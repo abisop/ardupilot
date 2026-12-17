@@ -420,7 +420,7 @@ void AC_PosControl::input_pos_NED_m(const Vector3p& pos_ned_m, float pos_terrain
     shape_pos_vel_accel_xy(pos_ned_m.xy(), vel_ne_ms, accel_ne_mss, _pos_desired_ned_m.xy(), _vel_desired_ned_ms.xy(), _accel_desired_ned_mss.xy(),
                            vel_max_ne_ms, _accel_max_ne_mss, _jerk_max_ne_msss, _dt_s, false);
 
-    float pos_d_m = pos_ned_m.z;
+    const auto pos_d_m = pos_ned_m.z;
     shape_pos_vel_accel(pos_d_m, 0, 0,
                         _pos_desired_ned_m.z, _vel_desired_ned_ms.z, _accel_desired_ned_mss.z,
                         -vel_max_d_ms, vel_max_d_ms,
@@ -574,9 +574,10 @@ void AC_PosControl::NE_init_controller()
 
     // initialise I terms from lean angles
     _pid_vel_ne_m.reset_filter();
-    // initialise the I term to (_accel_target_ned_mss - _accel_desired_ned_mss)
-    // _accel_desired_ned_mss is zero and can be removed from the equation
-    _pid_vel_ne_m.set_integrator((_accel_target_ned_mss.xy() - _vel_target_ned_ms.xy() * _pid_vel_ne_m.ff()));
+    // initialise the I term to the acceleration not explained by feedforward:
+    // _accel_target_ned_mss less _accel_offset_ned_mss, which NE_update_controller() adds back,
+    // and less the velocity feedforward. _accel_desired_ned_mss is zero here and can be omitted.
+    _pid_vel_ne_m.set_integrator((_accel_target_ned_mss.xy() - _accel_offset_ned_mss.xy() - _vel_target_ned_ms.xy() * _pid_vel_ne_m.ff()));
 
     // initialise ekf xy reset handler
     NE_init_ekf_reset();
@@ -903,7 +904,12 @@ void AC_PosControl::D_init_controller()
     _pos_target_ned_m.z = _pos_estimate_ned_m.z;
     _pos_desired_ned_m.z = _pos_target_ned_m.z - _pos_offset_ned_m.z;
 
-    _vel_target_ned_ms.z = _vel_estimate_ned_ms.z;
+    // scale the target so the velocity PID P and FF terms cancel on the first cycle:
+    //   0 = (target - measurement) * kP + target * kFF, so target = measurement * kP / (kP + kFF)
+    // negative FF is not compensated, and the target is the measurement if kP + kFF is not positive
+    const float kP = _pid_vel_d_m.kP();
+    const float kP_plus_kFF = kP + MAX(_pid_vel_d_m.ff(), 0.0f);
+    _vel_target_ned_ms.z = _vel_estimate_ned_ms.z * (is_positive(kP_plus_kFF) ? kP / kP_plus_kFF : 1.0f);
     _vel_desired_ned_ms.z = _vel_target_ned_ms.z - _vel_offset_ned_ms.z;
 
     // Reset I term of velocity PID
@@ -1292,7 +1298,7 @@ void AC_PosControl::D_init_offsets()
     _accel_offset_ned_mss.z = _accel_offset_target_ned_mss.z;
 }
 
-#if AP_SCRIPTING_ENABLED
+#if AP_EXTERNAL_BINDING_ENABLED
 // Sets additional position, velocity, and acceleration offsets in meters (NED frame) for scripting.
 // Offsets are added to the controller’s internal target.
 // Used in LUA
@@ -1412,7 +1418,7 @@ void AC_PosControl::get_stopping_point_NE_m(Vector2p &stopping_point_ne_m) const
 // Computes vertical stopping point in meters based on current velocity and acceleration.
 void AC_PosControl::get_stopping_point_D_m(postype_t &stopping_point_d_m) const
 {
-    float curr_pos_d_m = _pos_estimate_ned_m.z;
+    auto curr_pos_d_m = _pos_estimate_ned_m.z;
     curr_pos_d_m -= _pos_offset_ned_m.z;
 
     float curr_vel_d_ms = _vel_estimate_ned_ms.z;
@@ -1469,7 +1475,7 @@ void AC_PosControl::update_estimates(bool high_vibes)
 // Integrator is adjusted using velocity error when PID is being overridden.
 float AC_PosControl::get_throttle_with_vibration_override()
 {
-    const float thr_per_accel_d_mss = _motors.get_throttle_hover();
+    const float thr_per_accel_d_mss = _motors.get_throttle_hover() / GRAVITY_MSS;
     // Estimate throttle based on desired acceleration (manual feedforward gain).
     // Used when IMU vibrations corrupt raw acceleration measurements.
     // Allow integrator to compensate for velocity error only if not thrust-limited,

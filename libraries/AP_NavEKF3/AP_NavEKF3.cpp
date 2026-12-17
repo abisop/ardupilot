@@ -648,7 +648,14 @@ const AP_Param::GroupInfo NavEKF3::var_info[] = {
     // @RebootRequired: True
     AP_GROUPINFO("GSF_USE_MASK", 58, NavEKF3, _gsfUseMask, 3),
 
-    // 59 was GSF_DELAY which was never released in a stable version
+    // @Param: FLOW_GAIN_H
+    // @DisplayName: Optical flow nav gain full-scale height
+    // @Description: Height below which the navigation velocity gain is left at full scale while navigating on optical flow. Above it the gain falls as this value divided by the height above ground, to allow for flow velocity noise that grows with height. Larger values keep position hold more responsive at height, at more risk of a flow-driven oscillation. Values below 1 are treated as 1. Takes effect immediately.
+    // @Range: 1 40
+    // @Increment: 1
+    // @Units: m
+    // @User: Advanced
+    AP_GROUPINFO("FLOW_GAIN_H", 59, NavEKF3, _flowNavGainHgt, 4.0f),
 
     // @Param: GSF_RST_MAX
     // @DisplayName: Maximum number of resets to the EKF-GSF yaw estimate allowed
@@ -875,7 +882,7 @@ bool NavEKF3::InitialiseFilter(void)
     resetCoreErrors();
 
     // Set the primary initially to be users selected primary
-    primary = uint8_t(_primary_core) < num_cores? _primary_core : 0;
+    primary = _primary_core < num_cores? _primary_core : 0;
 
     // invalidate shared origin
     common_origin_valid = false;
@@ -962,7 +969,7 @@ void NavEKF3::UpdateFilter(void)
         runCoreSelection = (imuSampleTime_us - lastUnhealthyTime_us) > 1E7;
     }
 
-    const uint8_t user_primary = uint8_t(_primary_core) < num_cores? _primary_core : 0;
+    const uint8_t user_primary = _primary_core < num_cores? _primary_core : 0;
     bool lane_switching_enabled = true;
     if (option_is_enabled(Option::ManualLaneSwitch)) {
         lane_switching_enabled = false;
@@ -1147,12 +1154,14 @@ void NavEKF3::resetCoreErrors(void)
 }
 
 // set position, velocity and yaw sources to either 0=primary, 1=secondary, 2=tertiary
-void NavEKF3::setPosVelYawSourceSet(uint8_t source_set_idx)
+// returns false if the set was not selected; only a selection taken is logged for Replay
+bool NavEKF3::setPosVelYawSourceSet(uint8_t source_set_idx)
 {
-    if (source_set_idx < AP_NAKEKF_SOURCE_SET_MAX) {
-        dal.log_event3(AP_DAL::Event(uint8_t(AP_DAL::Event::setSourceSet0)+source_set_idx));
+    if (!sources.setPosVelYawSourceSet((AP_NavEKF_Source::SourceSetSelection)source_set_idx)) {
+        return false;
     }
-    sources.setPosVelYawSourceSet((AP_NavEKF_Source::SourceSetSelection)source_set_idx);
+    dal.log_event3(AP_DAL::Event(uint8_t(AP_DAL::Event::setSourceSet0)+source_set_idx));
+    return true;
 }
 
 // Check basic filter health metrics and return a consolidated health status
@@ -1378,7 +1387,7 @@ bool NavEKF3::getWind(Vector3f &wind) const
     return core[primary].getWind(wind);
 }
 
-// return earth magnetic field estimates in measurement units / 1000
+// return the earth magnetic field estimate in the NED frame (milligauss)
 void NavEKF3::getMagNED(Vector3f &magNED) const
 {
     if (core) {
@@ -1386,11 +1395,11 @@ void NavEKF3::getMagNED(Vector3f &magNED) const
     }
 }
 
-// return body magnetic field estimates in measurement units / 1000
-void NavEKF3::getMagXYZ(Vector3f &magXYZ) const
+// return the mag bias estimate in the body frame (milligauss)
+void NavEKF3::getMagBias(Vector3f &magBias) const
 {
     if (core) {
-        core[primary].getMagXYZ(magXYZ);
+        core[primary].getMagBias(magBias);
     }
 }
 
@@ -1505,30 +1514,14 @@ bool NavEKF3::getHAGL(float &HAGL) const
     return core[primary].getHAGL(HAGL);
 }
 
-// return the Euler roll, pitch and yaw angle in radians
-void NavEKF3::getEulerAngles(Vector3f &eulers) const
-{
-    if (core) {
-        core[primary].getEulerAngles(eulers);
-    }
-}
-
-// return the transformation matrix from XYZ (body) to NED axes
-void NavEKF3::getRotationBodyToNED(Matrix3f &mat) const
-{
-    if (core) {
-        core[primary].getRotationBodyToNED(mat);
-    }
-}
-
 // return the quaternions defining the rotation from XYZ (body) to NED axes
 void NavEKF3::getQuaternionBodyToNED(int8_t instance, Quaternion &quat) const
 {
     if (instance < 0 || instance >= num_cores) instance = primary;
     if (core) {
-        Matrix3f mat;
-        core[instance].getRotationBodyToNED(mat);
-        quat.from_rotation_matrix(mat);
+        core[instance].getQuaternion(quat);
+        // quaternion composition rotates the attitude into the vehicle body frame
+        quat *= dal.get_quat_vehicle_body_to_autopilot_body();
     }
 }
 
@@ -1643,14 +1636,15 @@ bool NavEKF3::configuredToUseGPSForPos(void) const
 // msecFlowMeas is the scheduler time in msec when the optical flow data was received from the sensor.
 // posOffset is the XYZ flow sensor position in the body frame in m
 // heightOverride is the fixed height of the sensor above ground in m, when on rover vehicles. 0 if not used
+// altMin is the altitude above terrain in m below which the sensor cannot focus. 0 if not used
 #if EK3_FEATURE_OPTFLOW_FUSION
-void NavEKF3::writeOptFlowMeas(const uint8_t rawFlowQuality, const Vector2f &rawFlowRates, const Vector2f &rawGyroRates, const uint32_t msecFlowMeas, const Vector3f &posOffset, float heightOverride)
+void NavEKF3::writeOptFlowMeas(const uint8_t rawFlowQuality, const Vector2f &rawFlowRates, const Vector2f &rawGyroRates, const uint32_t msecFlowMeas, const Vector3f &posOffset, float heightOverride, float altMin)
 {
-    dal.writeOptFlowMeas(rawFlowQuality, rawFlowRates, rawGyroRates, msecFlowMeas, posOffset, heightOverride);
+    dal.writeOptFlowMeas(rawFlowQuality, rawFlowRates, rawGyroRates, msecFlowMeas, posOffset, heightOverride, altMin);
 
     if (core) {
         for (uint8_t i=0; i<num_cores; i++) {
-            core[i].writeOptFlowMeas(rawFlowQuality, rawFlowRates, rawGyroRates, msecFlowMeas, posOffset, heightOverride);
+            core[i].writeOptFlowMeas(rawFlowQuality, rawFlowRates, rawGyroRates, msecFlowMeas, posOffset, heightOverride, altMin);
         }
     }
 }
@@ -1979,9 +1973,8 @@ const EKFGSF_yaw *NavEKF3::get_yawEstimator(void) const
 
 // Do a reset and bootstrap alignment of all EKF cores
 // return true if successful for all cores
-// When on the ground and stationary, gyros are recalibrated first so
-// the filter bootstraps with clean offsets.  In flight the gyro
-// calibration is skipped and the filter resets with existing biases.
+// Gyros are not recalibrated here: the filter always resets with the
+// existing gyro biases, whether on the ground or in flight.
 bool NavEKF3::InitialiseFilterBootstrap()
 {
     // ignore any data if the EKF is not started
